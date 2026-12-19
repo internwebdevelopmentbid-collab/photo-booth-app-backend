@@ -4,26 +4,27 @@ const Session = require("../models/Session");
 const Photo = require("../models/Photo");
 
 const { uploadBuffer, deleteImage } = require("../services/cloudinaryService");
-
 const { createFinalPhoto } = require("../services/imageService");
-
 const { createDownloadUrl, generateQRCode } = require("../services/qrService");
 
 const MAX_PHOTO_SIZE_MB = Number(process.env.MAX_PHOTO_SIZE_MB || 12);
-
 const PHOTO_DOWNLOAD_TTL_HOURS = Number(
   process.env.PHOTO_DOWNLOAD_TTL_HOURS || 24,
 );
+
+const TARGET_RATIO = 5 / 4;
+const RATIO_TOLERANCE = 0.005;
 
 // POST /api/photos/sessions/:sessionId
 const createPhoto = async (req, res, next) => {
   let uploadedPublicId = null;
   let createdPhotoId = null;
+  let sessionCompleted = false;
+  let completedSessionId = null;
 
   try {
     const { sessionId } = req.params;
 
-    // 1. Validate session ID.
     if (!/^[a-f\d]{24}$/i.test(sessionId)) {
       return res.status(400).json({
         success: false,
@@ -31,11 +32,10 @@ const createPhoto = async (req, res, next) => {
       });
     }
 
-    // 2. Validate uploaded image.
     if (!req.file || !req.file.buffer) {
       return res.status(400).json({
         success: false,
-        message: "Please provide a captured photo.",
+        message: "Please provide a captured PNG photo.",
       });
     }
 
@@ -46,7 +46,13 @@ const createPhoto = async (req, res, next) => {
       });
     }
 
-    // 3. Find and validate customer session.
+    if (req.file.mimetype !== "image/png") {
+      return res.status(400).json({
+        success: false,
+        message: "Only PNG photos are accepted.",
+      });
+    }
+
     const session = await Session.findById(sessionId);
 
     if (!session) {
@@ -73,7 +79,6 @@ const createPhoto = async (req, res, next) => {
       });
     }
 
-    // 4. Retrieve the frame snapshot saved in the session.
     const frame = session.frameSnapshot;
 
     if (!frame || !frame.imageUrl || !frame.width || !frame.height) {
@@ -83,8 +88,13 @@ const createPhoto = async (req, res, next) => {
       });
     }
 
-    // 5. Composite customer photo + selected frame ONLY.
-    // Logos and separators are not part of the final photo.
+    if (Math.abs(frame.width / frame.height - TARGET_RATIO) > RATIO_TOLERANCE) {
+      return res.status(409).json({
+        success: false,
+        message: "The active frame must have a 5:4 aspect ratio.",
+      });
+    }
+
     const processedPhoto = await createFinalPhoto({
       customerPhotoBuffer: req.file.buffer,
       frameUrl: frame.imageUrl,
@@ -92,18 +102,17 @@ const createPhoto = async (req, res, next) => {
       frameHeight: frame.height,
     });
 
-    // 6. Upload final JPEG to Cloudinary.
     const photoPublicId = `photo_${crypto.randomUUID()}`;
 
+    // Upload the PNG buffer without requesting JPEG conversion.
     const cloudinaryResult = await uploadBuffer(processedPhoto.buffer, {
       folder: "photo-booth/final-photos",
       publicId: photoPublicId,
-      format: "jpg",
+      format: "png",
     });
 
     uploadedPublicId = cloudinaryResult.public_id;
 
-    // 7. Generate secure download token.
     const downloadToken = crypto.randomBytes(32).toString("hex");
 
     const downloadTokenHash = crypto
@@ -117,7 +126,6 @@ const createPhoto = async (req, res, next) => {
       now.getTime() + PHOTO_DOWNLOAD_TTL_HOURS * 60 * 60 * 1000,
     );
 
-    // 8. Save photo information in MongoDB.
     const createdPhoto = await Photo.create({
       sessionId: session._id,
       boothId: session.boothId,
@@ -127,7 +135,7 @@ const createPhoto = async (req, res, next) => {
       imageUrl: cloudinaryResult.secure_url,
       width: processedPhoto.width,
       height: processedPhoto.height,
-      format: "jpg",
+      format: "png",
       sizeBytes: processedPhoto.sizeBytes,
       status: "ready",
       downloadTokenHash,
@@ -138,12 +146,9 @@ const createPhoto = async (req, res, next) => {
 
     createdPhotoId = createdPhoto._id;
 
-    // 9. Generate QR code and download URL.
     const downloadUrl = createDownloadUrl(createdPhoto._id, downloadToken);
-
     const qrCode = await generateQRCode(downloadUrl);
 
-    // 10. Complete session only if still active and unexpired.
     const updatedSession = await Session.findOneAndUpdate(
       {
         _id: session._id,
@@ -169,16 +174,16 @@ const createPhoto = async (req, res, next) => {
       const error = new Error(
         "This session has already been completed or expired.",
       );
-
       error.statusCode = 409;
       throw error;
     }
 
-    // 11. Return final photo and QR code.
+    sessionCompleted = true;
+    completedSessionId = session._id;
+
     return res.status(201).json({
       success: true,
       message: "Photo created successfully.",
-
       photo: {
         id: createdPhoto._id,
         imageUrl: createdPhoto.imageUrl,
@@ -187,28 +192,43 @@ const createPhoto = async (req, res, next) => {
         format: createdPhoto.format,
         downloadExpiresAt: createdPhoto.downloadExpiresAt,
       },
-
       qrCode,
       downloadUrl,
     });
   } catch (error) {
-    // 12. Cleanup MongoDB photo record if created.
     if (createdPhotoId) {
       try {
-        await Photo.deleteOne({
-          _id: createdPhotoId,
-        });
+        await Photo.deleteOne({ _id: createdPhotoId });
       } catch (cleanupError) {
         console.error("Photo database cleanup failed:", cleanupError.message);
       }
     }
 
-    // 13. Cleanup Cloudinary image if uploaded.
     if (uploadedPublicId) {
       try {
         await deleteImage(uploadedPublicId);
       } catch (cleanupError) {
         console.error("Cloudinary cleanup failed:", cleanupError.message);
+      }
+    }
+
+    // Restore the session if photo creation failed after session completion.
+    if (sessionCompleted && completedSessionId) {
+      try {
+        await Session.updateOne(
+          { _id: completedSessionId, status: "completed" },
+          {
+            $set: {
+              status: "active",
+              completedAt: null,
+            },
+            $inc: {
+              captureCount: -1,
+            },
+          },
+        );
+      } catch (cleanupError) {
+        console.error("Session rollback failed:", cleanupError.message);
       }
     }
 

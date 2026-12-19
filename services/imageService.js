@@ -1,11 +1,12 @@
 const sharp = require("sharp");
 
 const MAX_OVERLAY_SIZE = 15 * 1024 * 1024;
+const TARGET_RATIO = 5 / 4;
+const RATIO_TOLERANCE = 0.005;
 
 const downloadCloudinaryImage = async (imageUrl) => {
   const url = new URL(imageUrl);
 
-  // Only retrieve assets from Cloudinary's delivery domain.
   if (
     url.protocol !== "https:" ||
     !(
@@ -51,6 +52,7 @@ const validateOverlayDimensions = async (buffer, width, height) => {
     throw new Error("Invalid overlay image dimensions.");
   }
 
+  // This resizing applies only to the frame overlay, never the customer photo.
   return sharp(buffer)
     .rotate()
     .resize(width, height, {
@@ -65,7 +67,6 @@ const createFinalPhoto = async ({
   frameUrl,
   frameWidth,
   frameHeight,
-  separatorUrl,
 }) => {
   if (!Buffer.isBuffer(customerPhotoBuffer) || !customerPhotoBuffer.length) {
     throw new Error("Customer photo is missing.");
@@ -82,66 +83,61 @@ const createFinalPhoto = async ({
     throw new Error("Invalid frame dimensions.");
   }
 
+  // Validate the frame's aspect ratio.
+  if (Math.abs(frameWidth / frameHeight - TARGET_RATIO) > RATIO_TOLERANCE) {
+    throw new Error("The active frame must have a 5:4 landscape aspect ratio.");
+  }
+
+  // Read the captured image without resizing it.
   const photoMetadata = await sharp(customerPhotoBuffer).metadata();
 
-  if (!["jpeg", "jpg", "png", "webp"].includes(photoMetadata.format)) {
-    throw new Error("Unsupported customer photo format.");
+  if (
+    !photoMetadata.width ||
+    !photoMetadata.height ||
+    !["png"].includes(photoMetadata.format)
+  ) {
+    throw new Error("Customer photo must be a valid PNG image.");
   }
+
+  // Reject non-5:4 input instead of cropping or stretching it again.
+  if (
+    Math.abs(photoMetadata.width / photoMetadata.height - TARGET_RATIO) >
+    RATIO_TOLERANCE
+  ) {
+    throw new Error("Customer photo must have a 5:4 aspect ratio.");
+  }
+
+  // Preserve the captured photo's original pixel dimensions.
+  const outputWidth = photoMetadata.width;
+  const outputHeight = photoMetadata.height;
 
   const frameBuffer = await downloadCloudinaryImage(frameUrl);
 
+  // Match the frame to the photo dimensions, not the other way around.
   const frameOverlay = await validateOverlayDimensions(
     frameBuffer,
-    frameWidth,
-    frameHeight,
+    outputWidth,
+    outputHeight,
   );
 
-  const compositeLayers = [];
-
-  // Separator is placed above the customer photo.
-  if (separatorUrl) {
-    const separatorBuffer = await downloadCloudinaryImage(separatorUrl);
-
-    const separatorOverlay = await validateOverlayDimensions(
-      separatorBuffer,
-      frameWidth,
-      frameHeight,
-    );
-
-    compositeLayers.push({
-      input: separatorOverlay,
-      blend: "over",
-    });
-  }
-
-  // Frame is placed last, so its borders remain visible.
-  compositeLayers.push({
-    input: frameOverlay,
-    blend: "over",
-  });
-
+  // Composite the frame over the original PNG pixels.
   const finalBuffer = await sharp(customerPhotoBuffer, {
     limitInputPixels: 40000000,
   })
-    .rotate()
-    .resize(frameWidth, frameHeight, {
-      fit: "cover",
-      position: "centre",
-    })
-    .composite(compositeLayers)
-    .jpeg({
-      quality: 90,
-      mozjpeg: true,
-    })
+    .composite([
+      {
+        input: frameOverlay,
+        blend: "over",
+      },
+    ])
+    .png()
     .toBuffer();
-
-  const finalMetadata = await sharp(finalBuffer).metadata();
 
   return {
     buffer: finalBuffer,
-    width: finalMetadata.width,
-    height: finalMetadata.height,
-    format: "jpg",
+    width: outputWidth,
+    height: outputHeight,
+    format: "png",
     sizeBytes: finalBuffer.length,
   };
 };

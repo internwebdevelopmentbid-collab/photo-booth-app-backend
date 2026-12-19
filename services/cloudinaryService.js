@@ -39,6 +39,7 @@ const uploadBuffer = (buffer, options = {}) => {
         overwrite: false,
         type: "upload",
         format: options.format,
+        // Do not request automatic format or quality transformations.
       },
       (error, result) => {
         if (error) {

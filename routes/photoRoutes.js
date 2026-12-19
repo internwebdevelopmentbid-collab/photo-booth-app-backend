@@ -3,7 +3,6 @@ const multer = require("multer");
 const rateLimit = require("express-rate-limit");
 
 const { createPhoto } = require("../controllers/photoController");
-
 const { downloadPhoto } = require("../controllers/downloadController");
 
 const router = express.Router();
@@ -21,10 +20,8 @@ const upload = multer({
   },
 
   fileFilter: (req, file, cb) => {
-    const allowedTypes = ["image/jpeg", "image/png", "image/webp"];
-
-    if (!allowedTypes.includes(file.mimetype)) {
-      return cb(new Error("Only JPEG, PNG, and WebP photos are allowed."));
+    if (file.mimetype !== "image/png") {
+      return cb(new Error("Only PNG photos are allowed."));
     }
 
     cb(null, true);
@@ -55,10 +52,8 @@ const photoDownloadLimiter = rateLimit({
   },
 });
 
-// GET /api/photos/:photoId/download?token=...
 router.get("/:photoId/download", photoDownloadLimiter, downloadPhoto);
 
-// POST /api/photos/sessions/:sessionId
 router.post(
   "/sessions/:sessionId",
   photoCreationLimiter,
@@ -80,7 +75,7 @@ router.use((error, req, res, next) => {
     });
   }
 
-  if (error.message === "Only JPEG, PNG, and WebP photos are allowed.") {
+  if (error.message === "Only PNG photos are allowed.") {
     return res.status(400).json({
       success: false,
       message: error.message,

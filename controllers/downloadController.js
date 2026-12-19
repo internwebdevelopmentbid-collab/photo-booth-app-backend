@@ -6,7 +6,6 @@ const downloadPhoto = async (req, res, next) => {
     const { photoId } = req.params;
     const { token } = req.query;
 
-    // 1. Validate photo ID.
     if (!/^[a-f\d]{24}$/i.test(photoId)) {
       return res.status(400).json({
         success: false,
@@ -14,7 +13,6 @@ const downloadPhoto = async (req, res, next) => {
       });
     }
 
-    // 2. Validate download token.
     if (typeof token !== "string" || !/^[a-f\d]{64}$/i.test(token)) {
       return res.status(401).json({
         success: false,
@@ -24,7 +22,6 @@ const downloadPhoto = async (req, res, next) => {
 
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
 
-    // 3. Find photo.
     const photo = await Photo.findById(photoId).select("+downloadTokenHash");
 
     if (!photo || photo.status !== "ready") {
@@ -34,7 +31,6 @@ const downloadPhoto = async (req, res, next) => {
       });
     }
 
-    // 4. Verify token.
     if (
       !photo.downloadTokenHash ||
       !crypto.timingSafeEqual(
@@ -48,7 +44,6 @@ const downloadPhoto = async (req, res, next) => {
       });
     }
 
-    // 5. Verify expiry.
     const now = new Date();
 
     if (!photo.downloadExpiresAt || photo.downloadExpiresAt <= now) {
@@ -58,7 +53,6 @@ const downloadPhoto = async (req, res, next) => {
       });
     }
 
-    // 6. Validate Cloudinary URL.
     let imageUrl;
 
     try {
@@ -80,8 +74,9 @@ const downloadPhoto = async (req, res, next) => {
       });
     }
 
-    // 7. Fetch image from Cloudinary.
-    const imageResponse = await fetch(imageUrl.toString());
+    const imageResponse = await fetch(imageUrl.toString(), {
+      signal: AbortSignal.timeout(30000),
+    });
 
     if (!imageResponse.ok) {
       throw new Error("Unable to retrieve the photo from storage.");
@@ -89,7 +84,10 @@ const downloadPhoto = async (req, res, next) => {
 
     const imageBuffer = Buffer.from(await imageResponse.arrayBuffer());
 
-    // 8. Recheck validity and atomically record download.
+    const isPng = photo.format === "png";
+    const mimeType = isPng ? "image/png" : "image/jpeg";
+    const extension = isPng ? "png" : "jpg";
+
     const updatedPhoto = await Photo.findOneAndUpdate(
       {
         _id: photo._id,
@@ -117,16 +115,12 @@ const downloadPhoto = async (req, res, next) => {
       });
     }
 
-    // 9. Force browser download.
-    res.setHeader("Content-Type", "image/jpeg");
-
+    res.setHeader("Content-Type", mimeType);
     res.setHeader(
       "Content-Disposition",
-      `attachment; filename="photo-booth-${photo._id}.jpg"`,
+      `attachment; filename="photo-booth-${photo._id}.${extension}"`,
     );
-
     res.setHeader("Content-Length", imageBuffer.length);
-
     res.setHeader("Cache-Control", "private, no-store");
 
     return res.status(200).send(imageBuffer);

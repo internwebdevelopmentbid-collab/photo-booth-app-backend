@@ -51,8 +51,8 @@ const photoSchema = new mongoose.Schema(
 
     format: {
       type: String,
-      enum: ["jpg", "jpeg"],
-      default: "jpg",
+      enum: ["png", "jpg", "jpeg"],
+      default: "png",
     },
 
     sizeBytes: {
